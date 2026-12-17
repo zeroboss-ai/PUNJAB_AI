@@ -32,6 +32,7 @@ from .market.charts import ChartService
 from .market.chain import ChainService, KotakChainProvider, SampleChainProvider
 from .market.hub import HubEngineFeed, QuoteHub
 from .market.models import Instrument
+from .models import trim_memory
 from .netip import NetIp
 from .nse import NseClient, NseService, SampleNse
 from .market.sample import SAMPLE_DERIVS, SAMPLE_EQUITIES, SampleFeed, build_catalog
@@ -288,12 +289,16 @@ class Services:
         self._journal_loop_on = True
 
         def loop():
+            ticks = 0
             while not self._stopping.wait(20):
                 self.journal.sync()
                 try:
                     self._daily_summary()
                 except Exception:
                     log.exception("daily summary")
+                ticks += 1
+                if ticks % 15 == 0:
+                    trim_memory()
         threading.Thread(target=loop, name="journal-sync", daemon=True).start()
 
     # ------------------------------------------------------------------ static IP
@@ -618,6 +623,7 @@ class Services:
                 self.active_account_id = ""
                 self.journal.ns = None
                 self.chain.set_provider(None)
+                trim_memory()
             else:
                 if self.active_account_id not in self.accounts:
                     self.active_account_id = next(iter(self.accounts.keys()))
@@ -648,6 +654,9 @@ class Services:
                 self.feed.stop()
             if self.session and self.session.logged_in:
                 self.session.logout()
+            self.catalog.set(None)
+            if self._kotak_ins and hasattr(self._kotak_ins, "close"):
+                self._kotak_ins.close()
         except Exception:
             log.exception("shutdown")
 

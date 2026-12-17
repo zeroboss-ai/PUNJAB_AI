@@ -35,6 +35,8 @@ def setup_logging(log_dir: str) -> None:
         logging.StreamHandler(),
         logging.FileHandler(Path(log_dir) / f"terminal-{now_ist():%Y%m%d}.log"),
     ])
+    for noisy in ("neo_api_client", "httpx", "httpcore", "websockets"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
 def main() -> int:

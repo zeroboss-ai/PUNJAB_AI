@@ -137,10 +137,86 @@ def test_chain_raw_cache_is_bounded():
 
 
 def test_quotehub_prunes_unowned_quotes_past_limit():
+    unsubbed = []
+
+    class FeedSpy:
+        def subscribe_keys(self, keys):
+            pass
+
+        def unsubscribe_keys(self, keys):
+            unsubbed.extend(keys)
+
     hub = QuoteHub()
+    hub.attach_feed(FeedSpy())
     hub.want("ui", ["nse_fo|0"])
-    for i in range(2005):
+    hub.want("chain", ["nse_fo|10"])
+    hub.release("chain", ["nse_fo|10"])
+    assert "nse_fo|10" in unsubbed
+
+    for i in range(650):
         hub.update(Quote(f"nse_fo|{i}", float(i + 1)))
-    assert len(hub._q) < 2000
+    assert len(hub._q) < 600
     assert hub.get("nse_fo|0") is not None
     assert hub.get("nse_fo|1") is None
+
+
+def test_kotak_catalog_sqlite_streaming_and_queries(tmp_path):
+    from terminal.brokers.kotak import KotakInstruments, KotakSession
+    from terminal.config import load_config
+    from conftest import ROOT
+
+    cfg = load_config(ROOT / "config.yaml")
+    cfg.data_dir = str(tmp_path)
+    exp = (datetime.now(IST).date() + timedelta(days=10))
+    epoch = int((datetime.combine(exp, datetime.min.time(), tzinfo=IST).timestamp()) - 315511200)
+
+    csv_fo = "\n".join([
+        "pSymbol,pSymbolName,pTrdSymbol,pOptionType,pExpiryDate,dStrikePrice;,lLotSize,dTickSize,pDesc,pGroup",
+        f"75000,NIFTY,NIFTY26DEC25000CE,CE,{epoch},2500000,65,5,,",
+        f"75001,NIFTY,NIFTY26DEC25000PE,PE,{epoch},2500000,65,5,,",
+    ]).encode("utf-8")
+
+    class FakeClient:
+        def scrip_master(self, exchange_segment=""):
+            return {"filesPaths": [f"https://example.invalid/{exchange_segment}.csv"]}
+
+    sess = KotakSession()
+    sess.client = FakeClient()
+    ins = KotakInstruments(sess, cfg)
+    ins._download = staticmethod(lambda url: csv_fo)
+    cat = KotakCatalog(ins)
+
+    assert cat._use_sql is True
+    inst = cat.get("nse_fo|75000")
+    assert inst is not None and inst.symbol == "NIFTY26DEC25000CE" and inst.lot == 65 and inst.strike == 25000.0
+    assert cat.fo_names() == {"NIFTY": 65}
+    hits = cat.search("NIFTY 25000 CE")
+    assert any(h.key == "nse_fo|75000" for h in hits)
+    assert ins.db_path.exists()
+    cat.close()
+
+
+def test_nse_service_caches_compact_fo_view_and_recorder_caps(tmp_path):
+    from terminal.nse import NseService, SampleNse
+    from terminal.store import Store
+    from terminal.history import CandleDB, Recorder
+
+    store = Store(tmp_path / "t.db")
+    nse = NseService(SampleNse(), store, "sample")
+    res = nse.fo()
+    assert res["ok"] is True
+    # Cached FO value must be the compact view dict, not a huge list of raw contract dicts
+    assert isinstance(nse._parsed["fo"][1], dict)
+    assert "index_futures" in nse._parsed["fo"][1]
+
+    class EmptyCat:
+        def get(self, key):
+            return Instrument(key, "nse_fo", key.split("|")[1], f"SYM{key}", "OTHER", "EQ")
+
+    db = CandleDB(tmp_path / "c.db")
+    rec = Recorder(db, EmptyCat(), "market")
+    for i in range(3010):
+        rec._decide(f"nse_fo|{i}")
+    assert len(rec._accept) <= 2010
+    db._db.close()
+    store._db.close()

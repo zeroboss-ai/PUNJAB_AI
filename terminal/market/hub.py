@@ -67,9 +67,9 @@ class QuoteHub:
             q.ver = self._ver
             q.ts = q.ts or time.time()
             self._q[q.key] = q
-            if len(self._q) > 2000:
+            if len(self._q) > 600:
                 for ok in list(self._q):
-                    if len(self._q) <= 1500:
+                    if len(self._q) <= 400:
                         break
                     if ok not in self._owners and ok != q.key:
                         del self._q[ok]
@@ -135,6 +135,7 @@ class QuoteHub:
             feed.subscribe_keys(new)
 
     def release(self, owner: str, keys: list[str]) -> None:
+        unsub: list[str] = []
         with self._lock:
             for k in keys:
                 s = self._owners.get(k)
@@ -142,13 +143,24 @@ class QuoteHub:
                     s.discard(owner)
                     if not s:
                         del self._owners[k]
+                        unsub.append(k)
+            feed = self._feed
+        unsub_fn = getattr(feed, "unsubscribe_keys", None) if feed else None
+        if unsub and unsub_fn:
+            unsub_fn(unsub)
 
     def release_owner(self, owner: str) -> None:
+        unsub: list[str] = []
         with self._lock:
             for k in list(self._owners):
                 self._owners[k].discard(owner)
                 if not self._owners[k]:
                     del self._owners[k]
+                    unsub.append(k)
+            feed = self._feed
+        unsub_fn = getattr(feed, "unsubscribe_keys", None) if feed else None
+        if unsub and unsub_fn:
+            unsub_fn(unsub)
 
     def wanted(self) -> list[str]:
         with self._lock:

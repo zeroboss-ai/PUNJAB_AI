@@ -96,7 +96,7 @@ def _kind_from_row(opt: str) -> str:
 
 
 class KotakCatalog(Catalog):
-    """Reads Kotak's daily scrip-master CSVs (downloaded once per day per segment, then kept in memory)."""
+    """Reads Kotak's daily scrip-master CSVs into SQLite (zero DataFrames in RAM), with DataFrame fallback for mocks."""
 
     def __init__(self, instruments) -> None:           # KotakInstruments
         super().__init__()
@@ -104,9 +104,28 @@ class KotakCatalog(Catalog):
         self._frames: dict[str, Any] = {}
         self._frame_dates: dict[str, date] = {}
         self._loading: set[str] = set()
+        self._fo_date: date | None = None
+        self._mcx_date: date | None = None
+
+    @property
+    def _use_sql(self) -> bool:
+        return hasattr(self.ins, "ensure_segment") and hasattr(self.ins, "query_sql")
+
+    def close(self) -> None:
+        fn = getattr(self.ins, "close", None)
+        if callable(fn):
+            fn()
 
     def warm(self, segments=None) -> None:
         pass
+
+    @staticmethod
+    def _sql_row_to_inst(r: tuple) -> Instrument:
+        key, seg, tok, sym, name, kind, lot, tick, exp_iso, strike, desc = r
+        exp = date.fromisoformat(exp_iso) if exp_iso else None
+        if seg == MCX and not desc:
+            desc = cm.label_of(name)
+        return Instrument(key, seg, tok, sym, name, kind, lot=int(lot), tick=float(tick), expiry=exp, strike=strike, desc=desc)
 
     def _df(self, seg: str):
         today = now_ist().date()
@@ -160,9 +179,20 @@ class KotakCatalog(Catalog):
 
     def fo_names(self) -> dict[str, int]:
         """Every NSE underlying that has listed options (index or stock) -> its lot size. Read once from the F&O scrip master."""
+        today = now_ist().date()
         hit = getattr(self, "_fo_cache", None)
-        if hit is not None:
+        if hit is not None and self._fo_date == today:
             return hit
+        if self._use_sql:
+            self.ins.ensure_segment("nse_fo")
+            rows = self.ins.query_sql(
+                "SELECT UPPER(TRIM(name)), MAX(lot) FROM instruments "
+                "WHERE segment = 'nse_fo' AND kind IN ('CE', 'PE') AND TRIM(name) != '' "
+                "GROUP BY UPPER(TRIM(name))"
+            )
+            out = {n: max(int(l or 1), 1) for n, l in rows if n}
+            self._fo_cache, self._fo_date = out, today
+            return out
         df = self._df("nse_fo")
         c = self._cols(df)
         opt = df[c["opt"]].astype(str).str.upper()
@@ -173,7 +203,7 @@ class KotakCatalog(Catalog):
         for i, n in enumerate(names):
             if n and n not in out:
                 out[n] = max(int(_f(lots.iloc[i], 1)), 1) if lots is not None else 1
-        self._fo_cache = out
+        self._fo_cache, self._fo_date = out, today
         return out
 
     def fo_underlyings(self, q: str, limit: int = 12) -> list[dict]:
@@ -181,16 +211,26 @@ class KotakCatalog(Catalog):
         q = q.strip().upper()
         names = self.fo_names()
         desc: dict[str, str] = {}
-        cm = self._frames.get("nse_cm")                              # company names, only if the cash list is already loaded
-        if cm is not None:
-            c = self._cols(cm)
-            if c["name"] and c["desc"]:
-                grp = cm[c["grp"]].astype(str) if c["grp"] else None
-                sub = cm if grp is None else cm[grp.isin(["EQ", "BE"])]
-                nm = sub[c["name"]].astype(str).str.strip().str.upper()
-                for n, d in zip(nm, sub[c["desc"]].astype(str)):
+        if self._use_sql:
+            if self.ins.segment_loaded("nse_cm"):
+                rows = self.ins.query_sql(
+                    "SELECT UPPER(TRIM(name)), desc FROM instruments "
+                    "WHERE segment = 'nse_cm' AND desc != '' AND (grp = '' OR grp IN ('EQ', 'BE'))"
+                )
+                for n, d in rows:
                     if n in names and n not in desc:
                         desc[n] = d.strip()
+        else:
+            cm_df = self._frames.get("nse_cm")                              # company names, only if the cash list is already loaded
+            if cm_df is not None:
+                c = self._cols(cm_df)
+                if c["name"] and c["desc"]:
+                    grp = cm_df[c["grp"]].astype(str) if c["grp"] else None
+                    sub = cm_df if grp is None else cm_df[grp.isin(["EQ", "BE"])]
+                    nm = sub[c["name"]].astype(str).str.strip().str.upper()
+                    for n, d in zip(nm, sub[c["desc"]].astype(str)):
+                        if n in names and n not in desc:
+                            desc[n] = d.strip()
         first = sorted(n for n in names if n.startswith(q))
         second = sorted(n for n in names if n not in first and q in desc.get(n, "").upper()) if len(q) >= 3 else []
         return [{"name": n, "label": desc.get(n, n), "lot": names[n]} for n in (first + second)[:limit]]
@@ -201,6 +241,17 @@ class KotakCatalog(Catalog):
         seg, token = key.split("|", 1)
         if seg not in CASH + DERIV or not token.isdigit():
             return None
+        if self._use_sql:
+            try:
+                self.ins.ensure_segment(seg)
+                rows = self.ins.query_sql(
+                    "SELECT key, segment, token, symbol, name, kind, lot, tick, expiry, strike, desc "
+                    "FROM instruments WHERE key = ?",
+                    (f"{seg}|{int(token)}",),
+                )
+                return self._sql_row_to_inst(rows[0]) if rows else None
+            except Exception:
+                return None
         try:
             df = self._df(seg)
         except Exception:
@@ -226,6 +277,55 @@ class KotakCatalog(Catalog):
             segs = ("nse_fo", "bse_fo")
         else:
             segs = CASH
+        if self._use_sql:
+            today_iso = now_ist().date().isoformat()
+            for seg in segs:
+                if not self.ins.segment_loaded(seg) and seg in ("nse_fo", "bse_fo") and not (want_opt or nums) and len(name) < 3:
+                    continue
+                try:
+                    self.ins.ensure_segment(seg)
+                except Exception as e:
+                    log.warning("search: %s unavailable: %r", seg, e)
+                    continue
+                clauses = ["segment = ?"]
+                params: list[Any] = [seg]
+                if seg in CASH:
+                    clauses.append("(UPPER(name) LIKE ? OR UPPER(desc) LIKE ?)")
+                    params.extend([f"{name}%", f"%{name}%"])
+                    if seg == "nse_cm":
+                        clauses.append("(grp = '' OR grp IN ('EQ', 'BE', 'SM', 'ST', 'BZ', 'IV'))")
+                else:
+                    clauses.append("UPPER(name) LIKE ?")
+                    params.append(f"{name}%")
+                    if want_opt:
+                        clauses.append("kind = ?")
+                        params.append(want_opt)
+                    else:
+                        clauses.append("kind IN ('CE', 'PE', 'FUT')")
+                    if nums:
+                        ph = ",".join("?" for _ in nums)
+                        clauses.append(f"strike IN ({ph})")
+                        params.extend(float(n) for n in nums)
+                    clauses.append("(expiry IS NULL OR expiry >= ?)")
+                    params.append(today_iso)
+                for t in extra:
+                    clauses.append("UPPER(symbol) LIKE ?")
+                    params.append(f"%{t}%")
+                sql = (
+                    "SELECT key, segment, token, symbol, name, kind, lot, tick, expiry, strike, desc "
+                    f"FROM instruments WHERE {' AND '.join(clauses)} "
+                    "ORDER BY COALESCE(expiry, '9999-12-31'), COALESCE(strike, 0), kind "
+                    "LIMIT ?"
+                )
+                params.append(4000 if seg in DERIV else 60)
+                rows = self.ins.query_sql(sql, params)
+                insts = [self._sql_row_to_inst(r) for r in rows]
+                if seg in DERIV and insts:
+                    exps = sorted({i.expiry for i in insts if i.expiry})[:3]
+                    out.extend(i for i in insts if i.expiry in exps or i.expiry is None)
+                else:
+                    out.extend(insts)
+            return out[: limit * 4]
         for seg in segs:
             if seg not in self._frames and seg in ("nse_fo", "bse_fo") and not (want_opt or nums) and len(name) < 3:
                 continue                                        # don't download huge F&O files for a 1-2 letter search
@@ -289,6 +389,51 @@ class KotakCatalog(Catalog):
         if not words:
             return []
         hit = cm.resolve(words)
+        if self._use_sql:
+            mcx_ready = self.ins.segment_loaded(MCX)
+            if not hit and not mcx_ready and len(words[0]) < 3:
+                return []
+            if not (hit or mcx_ready or len(words[0]) >= 3):
+                return []
+            try:
+                self.ins.ensure_segment(MCX)
+            except Exception as e:
+                log.warning("MCX scrip master unavailable: %r", e)
+                return []
+            today_iso = now_ist().date().isoformat()
+            clauses = ["segment = ?", "(expiry IS NULL OR expiry >= ?)"]
+            params: list[Any] = [MCX, today_iso]
+            if hit:
+                ph = ",".join("?" for _ in hit)
+                clauses.append(f"UPPER(TRIM(name)) IN ({ph})")
+                params.extend(hit)
+            else:
+                clauses.append("UPPER(TRIM(name)) LIKE ?")
+                params.append(f"{words[0]}%")
+                for t in words[1:]:
+                    clauses.append("UPPER(symbol) LIKE ?")
+                    params.append(f"%{t}%")
+            if want_opt in ("CE", "PE"):
+                clauses.append("kind = ?")
+                params.append(want_opt)
+            elif nums:
+                clauses.append("kind IN ('CE', 'PE')")
+            else:
+                clauses.append("kind = 'FUT'")
+            if nums:
+                ph = ",".join("?" for _ in nums)
+                clauses.append(f"strike IN ({ph})")
+                params.extend(float(n) for n in nums)
+            sql = (
+                "SELECT key, segment, token, symbol, name, kind, lot, tick, expiry, strike, desc "
+                f"FROM instruments WHERE {' AND '.join(clauses)} "
+                "ORDER BY COALESCE(expiry, '9999-12-31'), COALESCE(strike, 0), kind LIMIT 4000"
+            )
+            insts = [self._sql_row_to_inst(r) for r in self.ins.query_sql(sql, params)]
+            if want_opt in ("CE", "PE") or nums:
+                exps = sorted({i.expiry for i in insts if i.expiry})[:3]
+                insts = [i for i in insts if i.expiry in exps or i.expiry is None]
+            return insts
         if not hit and (MCX not in self._frames and len(words[0]) < 3):
             return []
         df = self._mcx_df() if (hit or MCX in self._frames or len(words[0]) >= 3) else None
@@ -335,9 +480,21 @@ class KotakCatalog(Catalog):
 
     def mcx_names(self) -> dict[str, dict]:
         """Every MCX underlying that has OPTIONS in Kotak's file -> {lot, label, group, size}. Read once."""
+        today = now_ist().date()
         hit = getattr(self, "_mcx_cache", None)
-        if hit is not None:
+        if hit is not None and self._mcx_date == today:
             return hit
+        if self._use_sql:
+            self.ins.ensure_segment(MCX)
+            rows = self.ins.query_sql(
+                "SELECT UPPER(TRIM(name)), MAX(lot) FROM instruments "
+                "WHERE segment = ? AND kind IN ('CE', 'PE') AND TRIM(name) != '' "
+                "GROUP BY UPPER(TRIM(name))",
+                (MCX,),
+            )
+            out = {n: {"lot": max(int(l or 1), 1), **cm.info(n)} for n, l in rows if n}
+            self._mcx_cache, self._mcx_date = out, today
+            return out
         df = self._df(MCX)
         c = self._cols(df)
         opt = df[c["opt"]].astype(str).str.strip().str.upper()
@@ -347,7 +504,7 @@ class KotakCatalog(Catalog):
         for i, n in enumerate(sub[c["name"]].astype(str).str.strip().str.upper()):
             if n and n not in out:
                 out[n] = {"lot": max(int(_f(lots.iloc[i], 1)), 1) if lots is not None else 1, **cm.info(n)}
-        self._mcx_cache = out
+        self._mcx_cache, self._mcx_date = out, today
         return out
 
     def mcx_underlyings(self, q: str, limit: int = 12) -> list[dict]:
@@ -360,6 +517,21 @@ class KotakCatalog(Catalog):
     def mcx_future(self, name: str, on_or_after: date | None = None) -> Instrument | None:
         """The future an option on `name` is written on: the nearest future that expires on/after the option's expiry
         (ASSUMPTION - MCX options are options on futures; Kotak's file does not say which one). Without a date: the front month."""
+        today = now_ist().date()
+        cutoff = (on_or_after or today).isoformat()
+        if self._use_sql:
+            try:
+                self.ins.ensure_segment(MCX)
+                rows = self.ins.query_sql(
+                    "SELECT key, segment, token, symbol, name, kind, lot, tick, expiry, strike, desc "
+                    "FROM instruments WHERE segment = ? AND UPPER(TRIM(name)) = ? AND kind = 'FUT' "
+                    "AND expiry IS NOT NULL AND expiry >= ? ORDER BY expiry LIMIT 1",
+                    (MCX, name.strip().upper(), cutoff),
+                )
+                return self._sql_row_to_inst(rows[0]) if rows else None
+            except Exception as e:
+                log.warning("MCX scrip master unavailable: %r", e)
+                return None
         df = self._mcx_df()
         if df is None:
             return None
@@ -367,12 +539,13 @@ class KotakCatalog(Catalog):
         names = df[c["name"]].astype(str).str.strip().str.upper()
         opt = df[c["opt"]].astype(str).str.strip().str.upper()
         sub = df[names.eq(name.upper()) & ~opt.isin(["CE", "PE"])]
-        today = now_ist().date()
         futs = [self._row_to_inst(MCX, r, c) for _, r in sub.head(60).iterrows()]
         futs = sorted((i for i in futs if i.expiry and i.expiry >= (on_or_after or today)), key=lambda i: i.expiry)
         return futs[0] if futs else None
 
     def mcx_loaded(self) -> bool:
+        if self._use_sql:
+            return self.ins.segment_loaded(MCX)
         return MCX in self._frames
 
 

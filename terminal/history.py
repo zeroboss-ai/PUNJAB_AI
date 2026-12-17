@@ -169,6 +169,14 @@ class Recorder:
         else:
             ok = False
         self._accept[key] = ok
+        if len(self._accept) > 3000:
+            for old_k in list(self._accept):
+                if len(self._accept) <= 2000:
+                    break
+                if old_k not in SPOT_KEYS and old_k not in self._cur and old_k != key:
+                    self._accept.pop(old_k, None)
+                    self._meta.pop(old_k, None)
+            self._retry.clear()
         return ok
 
     def on_quote(self, q) -> None:

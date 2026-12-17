@@ -29,6 +29,7 @@ from typing import Any, Callable
 
 from .clock import now_ist
 from .market.chain import buildup, max_pain
+from .models import trim_memory
 
 log = logging.getLogger("nse")
 
@@ -82,13 +83,19 @@ def _need(cols: set[str], required: list[str], what: str) -> None:
                        f"NSE may have changed the format, so nothing is shown rather than wrong numbers.")
 
 
-def _rows(text: str) -> tuple[list[dict], set[str]]:
-    rd = csv.DictReader(io.StringIO(text.lstrip("﻿")))
-    rd.fieldnames = [(h or "").strip() for h in (rd.fieldnames or [])]
-    out = []
+def _iter_rows(text: str):
+    rd = csv.DictReader(io.StringIO(text.lstrip("\ufeff")))
+    cols = [(h or "").strip() for h in (rd.fieldnames or [])]
+    rd.fieldnames = cols
+    yield set(cols), None
     for r in rd:
-        out.append({(k or "").strip(): (v.strip() if isinstance(v, str) else v) for k, v in r.items()})
-    return out, set(rd.fieldnames or [])
+        yield None, {(k or "").strip(): (v.strip() if isinstance(v, str) else v) for k, v in r.items()}
+
+
+def _rows(text: str) -> tuple[list[dict], set[str]]:
+    it = _iter_rows(text)
+    cols, _ = next(it)
+    return [r for _, r in it if r is not None], cols
 
 
 # ------------------------------------------------------------------------------------------------ FII / DII
@@ -124,10 +131,11 @@ MIN_TURNOVER_CR = 10.0             # movers / delivery lists ignore stocks that 
 
 
 def parse_delivery(text: str, day: date | None = None) -> list[dict]:
-    rows, cols = _rows(text)
+    it = _iter_rows(text)
+    cols, _ = next(it)
     _need(cols, DELIVERY_REQUIRED, "delivery report")
     out = []
-    for r in rows:
+    for _, r in it:
         if r.get("SERIES") != "EQ":
             continue
         close, prev = num(r["CLOSE_PRICE"]), num(r["PREV_CLOSE"])
@@ -165,11 +173,12 @@ FO_OPT_REQUIRED = ["StrkPric", "OptnTp"]
 
 
 def parse_fo(text: str) -> list[dict]:
-    rows, cols = _rows(text)
+    it = _iter_rows(text)
+    cols, _ = next(it)
     _need(cols, FO_REQUIRED, "F&O bhavcopy")
     has_opt = all(c in cols for c in FO_OPT_REQUIRED)
     out = []
-    for r in rows:
+    for _, r in it:
         tp = r["FinInstrmTp"]
         if tp not in ("IDF", "STF", "IDO", "STO"):
             continue
@@ -573,15 +582,21 @@ class NseService:
         return {"ok": False, "reason": "unavailable", "error": err or "Delivery report unavailable."}
 
     # ---- F&O bhavcopy
+    def _fo_cached(self, key: tuple, text: str) -> dict:
+        if self._parsed.get("fo", (None,))[0] != key:
+            view = fo_view(parse_fo(text))
+            self._parsed["fo"] = (key, view)
+            trim_memory()
+        return self._parsed["fo"][1]
+
     def fo(self, day: str = "") -> dict:
         err = ""
         try:
             d = self._check_day(day)
             dd, text = self._latest(self.p.fo_csv, d)
-            key = (dd, len(text))
-            if self._parsed.get("fo", (None,))[0] != key:
-                self._parsed["fo"] = (key, parse_fo(text))
-            return {"ok": True, "source": self.source, "day": dd.isoformat(), **fo_view(self._parsed["fo"][1])}
+            view = self._fo_cached((dd, len(text)), text)
+            del text
+            return {"ok": True, "source": self.source, "day": dd.isoformat(), **view}
         except Exception as e:
             err = str(e)
             log.warning("fo fetch failed (%s); trying cache/fallback", err)
@@ -590,18 +605,16 @@ class NseService:
             cached = self._find_cached_csv("BhavCopy_NSE_FO_")
             if cached:
                 c_day, text = cached
-                key = (c_day, len(text))
-                if self._parsed.get("fo", (None,))[0] != key:
-                    self._parsed["fo"] = (key, parse_fo(text))
-                return {"ok": True, "source": self.source, "day": c_day.isoformat(), "error": err, **fo_view(self._parsed["fo"][1])}
+                view = self._fo_cached((c_day, len(text)), text)
+                del text
+                return {"ok": True, "source": self.source, "day": c_day.isoformat(), "error": err, **view}
 
             try:
                 fb_day = self.candidate_days()[0]
                 text = SampleNse(today=lambda: fb_day).fo_csv(fb_day)
-                key = (fb_day, len(text))
-                if self._parsed.get("fo", (None,))[0] != key:
-                    self._parsed["fo"] = (key, parse_fo(text))
-                return {"ok": True, "source": "sample", "day": fb_day.isoformat(), "error": err, **fo_view(self._parsed["fo"][1])}
+                view = self._fo_cached((fb_day, len(text)), text)
+                del text
+                return {"ok": True, "source": "sample", "day": fb_day.isoformat(), "error": err, **view}
             except Exception:
                 pass
         return {"ok": False, "reason": "unavailable", "error": err or "F&O positioning data unavailable."}

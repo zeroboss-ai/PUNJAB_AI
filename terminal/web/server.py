@@ -297,8 +297,15 @@ def create_app(svc: Services, password: str) -> FastAPI:
             log_files = sorted(glob.glob("logs/terminal-*.log"))
             if not log_files:
                 return {"ok": False, "reason": "no log files found"}
-            with open(log_files[-1], "r", encoding="utf-8", errors="ignore") as f:
-                content = f.readlines()
+            with open(log_files[-1], "rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                tail_bytes = min(size, 65536)
+                f.seek(size - tail_bytes, os.SEEK_SET)
+                raw = f.read().decode("utf-8", errors="ignore")
+            content = raw.splitlines()
+            if size > tail_bytes and content:
+                content = content[1:]
             return {"ok": True, "file": log_files[-1], "lines": content[-lines:]}
         except Exception as e:
             return {"ok": False, "error": str(e)}
