@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import date
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Instrument:
     key: str                    # "<segment>|<token>" - the ONE id used everywhere (feed, UI, watchlists)
     segment: str                # nse_cm | bse_cm | nse_fo | bse_fo | mcx_fo (commodities)
@@ -42,7 +42,7 @@ class Instrument:
                 "desc": self.desc, "label": self.label()}
 
 
-@dataclass
+@dataclass(slots=True)
 class Quote:
     key: str
     ltp: float

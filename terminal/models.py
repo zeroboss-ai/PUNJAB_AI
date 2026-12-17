@@ -1,7 +1,20 @@
 from __future__ import annotations
 
+import ctypes
+import gc
+import sys
 from dataclasses import dataclass
 from datetime import date, datetime
+
+
+def trim_memory() -> None:
+    """Collect Python cyclic garbage and ask glibc on Linux to return free arenas to the OS."""
+    gc.collect()
+    if sys.platform.startswith("linux"):
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
 
 INDEX = "INDEX"  # internal key for the index feed
 

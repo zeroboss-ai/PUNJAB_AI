@@ -67,6 +67,12 @@ class QuoteHub:
             q.ver = self._ver
             q.ts = q.ts or time.time()
             self._q[q.key] = q
+            if len(self._q) > 2000:
+                for ok in list(self._q):
+                    if len(self._q) <= 1500:
+                        break
+                    if ok not in self._owners and ok != q.key:
+                        del self._q[ok]
             self.tick_count += 1
             self.last_update = q.ts
             listeners = list(self._listeners)

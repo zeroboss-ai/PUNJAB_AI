@@ -32,7 +32,7 @@ from typing import Any, Callable
 
 from ..clock import now_ist
 from ..config import Config
-from ..models import INDEX, Contract, OrderError, OrderRequest, OrderStatus, OrderUnknown, Tick
+from ..models import INDEX, Contract, OrderError, OrderRequest, OrderStatus, OrderUnknown, Tick, trim_memory
 from .base import Subscription
 
 log = logging.getLogger("kotak")
@@ -287,17 +287,23 @@ class KotakInstruments:
 
     def _load(self, segment: str):
         import pandas as pd
-        key = (segment, now_ist().date())
+        today = now_ist().date()
+        key = (segment, today)
         if key in self._cache:
             return self._cache[key]
+        for k in [k for k in self._cache if k[0] == segment and k[1] != today]:
+            del self._cache[k]
         sess = self.s() if callable(self.s) else self.s
         client = getattr(sess, "client", sess)
         resp = client.scrip_master(exchange_segment=segment)
         url = self._csv_url(resp, segment)
-        df = pd.read_csv(io.BytesIO(self._download(url)), low_memory=False,
+        raw = self._download(url)
+        df = pd.read_csv(io.BytesIO(raw), low_memory=False,
                          usecols=lambda c: str(c).strip().rstrip(";").strip().lower() in _SCRIP_COLS)   # keep memory small
+        del raw
         df.columns = [str(c).strip().rstrip(";").strip().lower() for c in df.columns]   # "dStrikePrice;" -> dstrikeprice
         self._cache[key] = df
+        trim_memory()
         return df
 
     def candidates(self, instrument: str, ref_price: float, window: int, expiry_offset: int = 0):

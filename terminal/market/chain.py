@@ -587,6 +587,13 @@ class ChainService:
                     return hit
                 raise
             self._raw[k] = raw
+            if len(self._raw) > 12:
+                today = now_ist().date().isoformat()
+                for old_k in [ok for ok in self._raw if ok != k and ok[1] < today]:
+                    del self._raw[old_k]
+                while len(self._raw) > 12:
+                    oldest_k = min((ok for ok in self._raw if ok != k), key=lambda ok: self._raw[ok].fetched)
+                    del self._raw[oldest_k]
             return raw
 
     def raw_for(self, und: str, sel: str) -> RawChain:

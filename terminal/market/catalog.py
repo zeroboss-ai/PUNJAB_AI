@@ -12,6 +12,7 @@ from typing import Any
 
 from ..brokers.kotak import _f, parse_expiry
 from ..clock import now_ist
+from ..models import trim_memory
 from . import commodity as cm
 from .models import Instrument
 
@@ -30,10 +31,18 @@ class Catalog:
         self._lock = threading.Lock()
         self.status = "ready"
 
+    MAX_CACHED = 2000
+
     def register(self, *insts: Instrument) -> None:
         with self._lock:
             for i in insts:
                 self._reg[i.key] = i
+            if len(self._reg) > self.MAX_CACHED:
+                for k in list(self._reg):
+                    if len(self._reg) <= self.MAX_CACHED:
+                        break
+                    if self._reg[k].kind != "INDEX":
+                        del self._reg[k]
 
     def get(self, key: str) -> Instrument | None:
         with self._lock:
@@ -93,16 +102,24 @@ class KotakCatalog(Catalog):
         super().__init__()
         self.ins = instruments
         self._frames: dict[str, Any] = {}
+        self._frame_dates: dict[str, date] = {}
         self._loading: set[str] = set()
 
     def warm(self, segments=None) -> None:
         pass
 
     def _df(self, seg: str):
+        today = now_ist().date()
         df = self._frames.get(seg)
-        if df is None:
+        if df is None or self._frame_dates.get(seg) != today:
+            if seg in self._frames:
+                del self._frames[seg]
+                self._fo_cache = None
+                self._mcx_cache = None
+                trim_memory()
             df = self.ins._load(seg)
             self._frames[seg] = df
+            self._frame_dates[seg] = today
         return df
 
     def _col(self, df, *names):
@@ -367,7 +384,15 @@ class LazyCatalog(Catalog):
         self.inner: Catalog | None = None
 
     def set(self, inner: Catalog | None) -> None:
+        prev = self.inner
         self.inner = inner
+        if prev is not None and prev is not inner:
+            close_fn = getattr(prev, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
 
     def _lookup(self, key: str) -> Instrument | None:
         return self.inner.get(key) if self.inner else None

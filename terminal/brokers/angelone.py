@@ -7,23 +7,25 @@ Includes built-in native REST implementation so it works with or without externa
 """
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
 import re
-import uuid
-import json
+import shutil
+import sqlite3
 import threading
 import time
 import urllib.request
+import uuid
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 import requests
 
 from ..clock import now_ist
-from ..models import OrderError, Tick
+from ..models import OrderError, Tick, trim_memory
 from ..trading.models import Funds, OrderRow, OrderTicket, PositionRow, TradeRow
 from ..market.catalog import Catalog
 from ..market.hub import QuoteHub
@@ -618,8 +620,81 @@ def parse_angel_expiry(s: str) -> date | None:
     return None
 
 
+def _iter_json_array(path: Path, chunk_size: int = 512 * 1024):
+    """Stream objects from a top-level JSON array file without loading the full file into memory."""
+    decoder = json.JSONDecoder()
+    with open(path, "r", encoding="utf-8-sig") as f:
+        buf = f.read(chunk_size)
+        pos = 0
+        while True:
+            while pos < len(buf) and buf[pos] in " \t\r\n,":
+                pos += 1
+            if pos >= len(buf):
+                more = f.read(chunk_size)
+                if not more:
+                    return
+                buf = more
+                pos = 0
+                continue
+            if buf[pos] == "[":
+                pos += 1
+                break
+            raise ValueError(f"Expected JSON array '[' in {path}")
+
+        while True:
+            while True:
+                while pos < len(buf) and buf[pos] in " \t\r\n,":
+                    pos += 1
+                if pos < len(buf):
+                    break
+                more = f.read(chunk_size)
+                if not more:
+                    return
+                buf = more
+                pos = 0
+
+            if buf[pos] == "]":
+                return
+
+            while True:
+                try:
+                    obj, end = decoder.raw_decode(buf, pos)
+                    pos = end
+                    if isinstance(obj, dict):
+                        yield obj
+                    if pos > chunk_size:
+                        buf = buf[pos:]
+                        pos = 0
+                    break
+                except json.JSONDecodeError:
+                    more = f.read(chunk_size)
+                    if not more:
+                        raise
+                    buf = buf[pos:] + more
+                    pos = 0
+
+
+_ANGEL_DB_SCHEMA = """
+CREATE TABLE IF NOT EXISTS instruments (
+    key TEXT PRIMARY KEY,
+    segment TEXT NOT NULL,
+    token TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    lot INTEGER NOT NULL,
+    tick REAL NOT NULL,
+    expiry TEXT,
+    strike REAL
+);
+CREATE INDEX IF NOT EXISTS idx_angel_sym ON instruments (symbol);
+CREATE INDEX IF NOT EXISTS idx_angel_opt ON instruments (name, expiry, kind);
+CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+"""
+
+
 class AngelOneCatalog(Catalog):
-    """Reads Angel One instruments from OpenAPIScripMaster.json."""
+    """SQLite-backed Angel One instrument catalog (streams OpenAPIScripMaster.json with minimal RAM)."""
 
     SCRIP_MASTER_URL = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
 
@@ -627,9 +702,11 @@ class AngelOneCatalog(Catalog):
         super().__init__()
         self.data_dir = Path(data_dir)
         self.master_path = self.data_dir / "angel_scrip_master.json"
-        self._by_key: dict[str, Instrument] = {}
-        self._by_symbol: dict[str, Instrument] = {}
-        self._options_by_und_exp: dict[tuple[str, str], list[Instrument]] = {}
+        self.db_path = self.data_dir / "angel_scrip_master.db"
+        self._db_lock = threading.Lock()
+        self._db: sqlite3.Connection | None = None
+        self._index_by_key: dict[str, Instrument] = {}
+        self._index_by_sym: dict[str, Instrument] = {}
         self._expiries_by_und: dict[str, set[str]] = {}
         self._lots: dict[str, int] = {}
         self._fo_underlyings: set[str] = set()
@@ -644,99 +721,80 @@ class AngelOneCatalog(Catalog):
             tok = c["token"]
             inst = Instrument(c["key"], seg, tok, c["label"], c["name"], "INDEX", lot=c["lot"], tick=0.05)
             self.register(inst)
-            self._by_key[c["key"]] = inst
-            self._by_key[f"{seg}|{tok}"] = inst
-            self._by_symbol[c["label"]] = inst
+            self._index_by_key[c["key"]] = inst
+            self._index_by_key[f"{seg}|{tok}"] = inst
+            self._index_by_sym[c["label"]] = inst
+
+    def _conn(self) -> sqlite3.Connection:
+        if self._db is None:
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            db = sqlite3.connect(str(self.db_path), check_same_thread=False)
+            db.executescript(_ANGEL_DB_SCHEMA)
+            self._db = db
+        return self._db
+
+    def close(self) -> None:
+        with self._db_lock:
+            if self._db is not None:
+                try:
+                    self._db.close()
+                except Exception:
+                    pass
+                self._db = None
+
+    @staticmethod
+    def _row_to_inst(r: tuple) -> Instrument:
+        key, seg, tok, sym, name, kind, lot, tick, exp_iso, strike = r
+        exp_d = date.fromisoformat(exp_iso) if exp_iso else None
+        return Instrument(
+            key=key, segment=seg, token=tok, symbol=sym, name=name,
+            kind=kind, lot=lot, tick=tick, expiry=exp_d, strike=strike, desc=sym,
+        )
 
     def warm_background(self) -> None:
         threading.Thread(target=self._load_master, name="angel-catalog-loader", daemon=True).start()
 
-    def _load_master(self) -> None:
+    def _load_summary_from_db(self) -> bool:
         try:
-            raw_data = None
-            if self.master_path.exists():
-                mtime = self.master_path.stat().st_mtime
-                if time.time() - mtime < 86400:  # Fresh within 24 hours
-                    try:
-                        with open(self.master_path, "r", encoding="utf-8") as f:
-                            raw_data = json.load(f)
-                    except Exception as e:
-                        log.warning("failed reading local angel_scrip_master.json: %s", e)
-
-            if raw_data is None:
-                self.status = "loading"
-                log.info("Downloading Angel One scrip master from %s ...", self.SCRIP_MASTER_URL)
-                req = urllib.request.Request(self.SCRIP_MASTER_URL, headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(req, timeout=35) as res:
-                    raw_bytes = res.read()
-                raw_data = json.loads(raw_bytes.decode("utf-8"))
-                self.data_dir.mkdir(parents=True, exist_ok=True)
-                with open(self.master_path, "w", encoding="utf-8") as f:
-                    f.write(json.dumps(raw_data))
-
-            self._index_master(raw_data)
+            with self._db_lock:
+                db = self._conn()
+                built = db.execute("SELECT v FROM meta WHERE k = 'built_at'").fetchone()
+                if not built:
+                    return False
+                opt_rows = db.execute(
+                    "SELECT DISTINCT name, expiry, lot FROM instruments WHERE kind IN ('CE', 'PE') AND expiry IS NOT NULL"
+                ).fetchall()
+                mcx_fut_rows = db.execute(
+                    "SELECT key, segment, token, symbol, name, kind, lot, tick, expiry, strike "
+                    "FROM instruments WHERE segment = 'mcx_fo' AND kind = 'FUT'"
+                ).fetchall()
+                mcx_name_rows = db.execute(
+                    "SELECT name, MAX(lot) FROM instruments WHERE segment = 'mcx_fo' GROUP BY name"
+                ).fetchall()
         except Exception as e:
-            log.exception("AngelOneCatalog load error: %s", e)
-            self.status = "error"
+            log.warning("failed reading angel_scrip_master.db summary: %s", e)
+            return False
 
-    def _index_master(self, raw_data: list[dict]) -> None:
-        opts_map: dict[tuple[str, str], list[Instrument]] = {}
         exps_map: dict[str, set[str]] = {}
         fo_unds: set[str] = set()
-        mcx_futs: dict[str, list[Instrument]] = {}
-        mcx_nms: dict[str, dict] = {}
-        by_key: dict[str, Instrument] = dict(self._by_key)
-        by_sym: dict[str, Instrument] = dict(self._by_symbol)
         lots: dict[str, int] = {}
+        for name, exp_iso, lot in opt_rows:
+            exps_map.setdefault(name, set()).add(exp_iso)
+            fo_unds.add(name)
+            lots[name] = int(lot)
 
-        for row in raw_data:
-            tok = str(row.get("token") or "").strip()
-            sym = str(row.get("symbol") or "").strip()
-            name = str(row.get("name") or "").strip().upper()
-            exch = str(row.get("exch_seg") or "").upper()
-            itype = str(row.get("instrumenttype") or "").upper()
+        mcx_futs: dict[str, list[Instrument]] = {}
+        for r in mcx_fut_rows:
+            inst = self._row_to_inst(r)
+            mcx_futs.setdefault(inst.name, []).append(inst)
 
-            seg = SEGMENT_MAP.get(exch, "nse_cm")
-            key = f"{seg}|{tok}"
-            lot = max(1, int(_f(row.get("lotsize"), 1)))
-            tick_raw = _f(row.get("tick_size"), 0.05)
-            tick = tick_raw / 100.0 if tick_raw > 1 else max(0.05, tick_raw)
-            exp_date = parse_angel_expiry(row.get("expiry") or "")
-            raw_strike = _f(row.get("strike"), 0.0)
-            strike = (raw_strike / 100.0) if raw_strike > 0 else None
-
-            if itype == "AMXIDX":
-                kind = "INDEX"
-            elif itype in ("OPTIDX", "OPTSTK", "OPTFUT", "OPTCOM") or sym.endswith(("CE", "PE")):
-                kind = "CE" if sym.endswith("CE") else "PE"
-            elif itype in ("FUTIDX", "FUTSTK", "FUTCOM", "FUT") or (exch == "MCX" and not sym.endswith(("CE", "PE"))):
-                kind = "FUT"
-            else:
-                kind = "EQ" if exch in ("NSE", "BSE") and not exp_date else "OTHER"
-
-            inst = Instrument(
-                key=key, segment=seg, token=tok, symbol=sym, name=name,
-                kind=kind, lot=lot, tick=tick, expiry=exp_date, strike=strike, desc=sym
-            )
-            by_key[key] = inst
-            by_sym[sym] = inst
-
-            if kind in ("CE", "PE") and exp_date:
-                iso = exp_date.isoformat()
-                opts_map.setdefault((name, iso), []).append(inst)
-                exps_map.setdefault(name, set()).add(iso)
-                fo_unds.add(name)
-                lots[name] = lot
-
-            if exch == "MCX":
-                if kind == "FUT":
-                    mcx_futs.setdefault(name, []).append(inst)
-                mcx_nms[name] = {"lot": lot, **cm.info(name)}
+        mcx_nms: dict[str, dict] = {
+            name: {"lot": int(lot), **cm.info(name)}
+            for name, lot in mcx_name_rows if name
+        }
 
         with self._lock:
-            self._by_key = by_key
-            self._by_symbol = by_sym
-            self._options_by_und_exp = opts_map
+            self._reg = {k: v for k, v in self._reg.items() if v.kind == "INDEX"}
             self._expiries_by_und = exps_map
             self._fo_underlyings = fo_unds
             self._mcx_futures = mcx_futs
@@ -744,19 +802,158 @@ class AngelOneCatalog(Catalog):
             self._lots = lots
             self._mcx_loaded = True
             self.status = "ready"
-        log.info("AngelOneCatalog indexing complete: %d instruments, %d option buckets", len(by_key), len(opts_map))
+        log.info("AngelOneCatalog loaded cached SQLite index: %d F&O underlyings, %d MCX names", len(fo_unds), len(mcx_nms))
+        return True
+
+    def _load_master(self) -> None:
+        try:
+            now = time.time()
+            if self.db_path.exists() and (now - self.db_path.stat().st_mtime) < 86400:
+                if self._load_summary_from_db():
+                    return
+
+            self.status = "loading"
+            downloaded_fresh = False
+            use_local_json = self.master_path.exists() and (now - self.master_path.stat().st_mtime) < 86400
+            if not use_local_json:
+                log.info("Streaming Angel One scrip master from %s ...", self.SCRIP_MASTER_URL)
+                self.data_dir.mkdir(parents=True, exist_ok=True)
+                tmp_path = self.master_path.with_suffix(".json.tmp")
+                req = urllib.request.Request(self.SCRIP_MASTER_URL, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=45) as res, open(tmp_path, "wb") as out_f:
+                    shutil.copyfileobj(res, out_f, 65536)
+                os.replace(tmp_path, self.master_path)
+                downloaded_fresh = True
+
+            self._index_master(_iter_json_array(self.master_path))
+            if downloaded_fresh and self.master_path.exists():
+                try:
+                    self.master_path.unlink()  # free ~35 MB disk now that SQLite index is built
+                except Exception:
+                    pass
+        except Exception as e:
+            log.exception("AngelOneCatalog load error: %s", e)
+            self.status = "error"
+        finally:
+            trim_memory()
+
+    def _index_master(self, raw_data: Iterable[dict]) -> None:
+        exps_map: dict[str, set[str]] = {}
+        fo_unds: set[str] = set()
+        mcx_futs: dict[str, list[Instrument]] = {}
+        mcx_nms: dict[str, dict] = {}
+        lots: dict[str, int] = {}
+        total_kept = 0
+        batch: list[tuple] = []
+
+        with self._db_lock:
+            db = self._conn()
+            db.execute("BEGIN")
+            try:
+                db.execute("DELETE FROM instruments")
+                db.execute("DELETE FROM meta")
+                for row in raw_data:
+                    exch = str(row.get("exch_seg") or "").upper()
+                    seg = SEGMENT_MAP.get(exch)
+                    if not seg:
+                        continue
+                    tok = str(row.get("token") or "").strip()
+                    if not tok:
+                        continue
+                    sym = str(row.get("symbol") or "").strip()
+                    name = str(row.get("name") or "").strip().upper()
+                    itype = str(row.get("instrumenttype") or "").upper()
+                    key = f"{seg}|{tok}"
+                    lot = max(1, int(_f(row.get("lotsize"), 1)))
+                    tick_raw = _f(row.get("tick_size"), 0.05)
+                    tick = tick_raw / 100.0 if tick_raw > 1 else max(0.05, tick_raw)
+                    exp_date = parse_angel_expiry(row.get("expiry") or "")
+                    exp_iso = exp_date.isoformat() if exp_date else None
+                    raw_strike = _f(row.get("strike"), 0.0)
+                    strike = (raw_strike / 100.0) if raw_strike > 0 else None
+
+                    if itype == "AMXIDX":
+                        kind = "INDEX"
+                    elif itype in ("OPTIDX", "OPTSTK", "OPTFUT", "OPTCOM") or sym.endswith(("CE", "PE")):
+                        kind = "CE" if sym.endswith("CE") else "PE"
+                    elif itype in ("FUTIDX", "FUTSTK", "FUTCOM", "FUT") or (exch == "MCX" and not sym.endswith(("CE", "PE"))):
+                        kind = "FUT"
+                    else:
+                        kind = "EQ" if exch in ("NSE", "BSE") and not exp_date else "OTHER"
+
+                    batch.append((key, seg, tok, sym, name, kind, lot, tick, exp_iso, strike))
+                    total_kept += 1
+                    if len(batch) >= 4000:
+                        db.executemany(
+                            "INSERT OR REPLACE INTO instruments VALUES (?,?,?,?,?,?,?,?,?,?)",
+                            batch,
+                        )
+                        batch.clear()
+
+                    if kind in ("CE", "PE") and exp_iso:
+                        exps_map.setdefault(name, set()).add(exp_iso)
+                        fo_unds.add(name)
+                        lots[name] = lot
+
+                    if exch == "MCX":
+                        if kind == "FUT":
+                            mcx_futs.setdefault(name, []).append(
+                                Instrument(
+                                    key=key, segment=seg, token=tok, symbol=sym, name=name,
+                                    kind=kind, lot=lot, tick=tick, expiry=exp_date, strike=strike, desc=sym,
+                                )
+                            )
+                        mcx_nms[name] = {"lot": lot, **cm.info(name)}
+
+                if batch:
+                    db.executemany(
+                        "INSERT OR REPLACE INTO instruments VALUES (?,?,?,?,?,?,?,?,?,?)",
+                        batch,
+                    )
+                    batch.clear()
+
+                db.execute("INSERT OR REPLACE INTO meta (k, v) VALUES ('built_at', ?)", (str(int(time.time())),))
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise
+
+        with self._lock:
+            self._reg = {k: v for k, v in self._reg.items() if v.kind == "INDEX"}
+            self._expiries_by_und = exps_map
+            self._fo_underlyings = fo_unds
+            self._mcx_futures = mcx_futs
+            self._mcx_names = mcx_nms
+            self._lots = lots
+            self._mcx_loaded = True
+            self.status = "ready"
+        log.info("AngelOneCatalog SQLite indexing complete: %d instruments, %d F&O underlyings", total_kept, len(fo_unds))
 
     def _lookup(self, key: str) -> Instrument | None:
-        with self._lock:
-            hit = self._by_key.get(key)
+        hit = self._index_by_key.get(key)
         if hit:
             return hit
-        if "|" in key:
-            seg, tok = key.split("|", 1)
-            with self._lock:
-                hit = self._by_symbol.get(tok)
-            if hit:
-                return hit
+        with self._db_lock:
+            db = self._conn()
+            row = db.execute(
+                "SELECT key, segment, token, symbol, name, kind, lot, tick, expiry, strike "
+                "FROM instruments WHERE key = ?",
+                (key,),
+            ).fetchone()
+            if row:
+                return self._row_to_inst(row)
+            if "|" in key:
+                _, tok = key.split("|", 1)
+                idx_hit = self._index_by_sym.get(tok)
+                if idx_hit:
+                    return idx_hit
+                row = db.execute(
+                    "SELECT key, segment, token, symbol, name, kind, lot, tick, expiry, strike "
+                    "FROM instruments WHERE symbol = ? LIMIT 1",
+                    (tok,),
+                ).fetchone()
+                if row:
+                    return self._row_to_inst(row)
         return None
 
     def search(self, q: str, limit: int = 25) -> list[Instrument]:
@@ -766,19 +963,32 @@ class AngelOneCatalog(Catalog):
         out: list[Instrument] = []
         with self._lock:
             regs = list(self._reg.values())
-            all_insts = list(self._by_key.values())
 
         for i in regs:
             hay = f"{i.name} {i.symbol}".upper()
             if all(t in hay for t in toks) and i.kind == "INDEX":
                 out.append(i)
 
-        for i in all_insts:
-            hay = f"{i.name} {i.symbol}".upper()
-            if all(t in hay for t in toks):
-                out.append(i)
-                if len(out) >= limit * 2:
-                    break
+        clauses = []
+        params: list[Any] = []
+        for t in toks:
+            pat = f"%{t}%"
+            clauses.append("(name LIKE ? OR UPPER(symbol) LIKE ?)")
+            params.extend([pat, pat])
+        word = toks[0]
+        sql = (
+            "SELECT key, segment, token, symbol, name, kind, lot, tick, expiry, strike "
+            f"FROM instruments WHERE {' AND '.join(clauses)} "
+            "ORDER BY CASE WHEN name = ? THEN 0 ELSE 1 END, "
+            "CASE WHEN kind IN ('INDEX', 'EQ') THEN 0 ELSE 1 END, "
+            "COALESCE(expiry, '9999-12-31'), COALESCE(strike, 0), kind "
+            "LIMIT ?"
+        )
+        params.extend([word, limit * 2])
+        with self._db_lock:
+            rows = self._conn().execute(sql, params).fetchall()
+        for r in rows:
+            out.append(self._row_to_inst(r))
 
         seen, uniq = set(), []
         for i in out:
@@ -806,17 +1016,27 @@ class AngelOneCatalog(Catalog):
         return sorted(e for e in exps if e >= today)
 
     def options_for(self, und: str, expiry: str) -> list[Instrument]:
-        with self._lock:
-            return sorted(self._options_by_und_exp.get((und.strip().upper(), expiry), []),
-                          key=lambda i: (i.strike or 0, i.kind))
+        target = und.strip().upper()
+        with self._db_lock:
+            rows = self._conn().execute(
+                "SELECT key, segment, token, symbol, name, kind, lot, tick, expiry, strike "
+                "FROM instruments WHERE name = ? AND expiry = ? AND kind IN ('CE', 'PE') "
+                "ORDER BY COALESCE(strike, 0), kind",
+                (target, expiry),
+            ).fetchall()
+        return [self._row_to_inst(r) for r in rows]
 
     def lot_for(self, und: str, expiry: str = "") -> int:
         target = und.strip().upper()
+        if expiry:
+            with self._db_lock:
+                row = self._conn().execute(
+                    "SELECT lot FROM instruments WHERE name = ? AND expiry = ? AND kind IN ('CE', 'PE') LIMIT 1",
+                    (target, expiry),
+                ).fetchone()
+            if row:
+                return int(row[0])
         with self._lock:
-            if (target, expiry) in self._options_by_und_exp:
-                opts = self._options_by_und_exp[(target, expiry)]
-                if opts:
-                    return opts[0].lot
             return self._lots.get(target, 50 if "NIFTY" in target else 1)
 
     def mcx_names(self) -> dict[str, dict]:
